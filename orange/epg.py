@@ -1,349 +1,208 @@
-#!/usr/bin/env python
-# coding: utf-8
-
-from bs4 import BeautifulSoup
-import aiohttp
+"""EPG scraper for programtv.onet.pl."""
 import datetime
-import asyncio
 import logging
+
+import aiohttp
+from bs4 import BeautifulSoup
+from fuzzywuzzy import process
 
 _CACHE = {}
 _LOGGER = logging.getLogger(__name__)
-BASE_URL = 'https://programtv.onet.pl'
+BASE_URL = "https://programtv.onet.pl"
+FAKE_IMG = (
+    "http://ocdn.eu/program-tv-transforms/1/LCFktlEYWRtL2IzNzk5OGMwYTExODlhNWNmYzA4ZWY5"
+    "OTQwNTllNTQ4N2Q3N2U2Y2RkMWVlMTIxMGU4NTRmYjdiYzllNmNmNjKRlQLNASwAwsM"
+)
+_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
 
-async def _async_request_soup(url):
-    '''
-    Perform a GET web request and return a bs4 parser
-    '''
-
-    _LOGGER.debug('GET %s', url)
-    # text = urlopen(url)
-    # return BeautifulSoup(text, 'html.parser')
-
-    async with aiohttp.ClientSession() as session:
-        # print('_async_request_soup url', url)
-        resp = await session.get(url)
-        # print('_async_request_soup resp', resp)
-        text = await resp.text()
-
-        return BeautifulSoup(text, 'html.parser')
-
-
-async def async_determine_channel(channel):
-    '''
-    Check whether the current channel is correct. If not try to determine it
-    using fuzzywuzzy
-    '''
-    from fuzzywuzzy import process
-    channel_data = await async_get_channels()
-    # print('async_determine_channel channel_data ', channel_data)
-
-    # print(len(channel_data['data']))
-
-    if not channel_data:
-        _LOGGER.error('No channel data. Cannot determine requested channel.')
-        return
-    channels = [c for c in channel_data.get('data', {}).keys()]
-    # print('async_determine_channel channels ', channels)
-    if channel in channels:
-        # print('if async_determine_channel channel ', channel)
-        return channel
-    else:
-        res = process.extractOne(channel, channels)[0]
-        _LOGGER.debug('No direct match found for %s. Resort to guesswork.'
-                      'Guessed %s', channel, res)
-        # print('async_determine_channel res', channel, res)
-        return res
+async def _async_request_soup(url, session=None):
+    """Perform a GET request and return a BeautifulSoup parser."""
+    _LOGGER.debug("GET %s", url)
+    if session is None:
+        async with aiohttp.ClientSession(timeout=_TIMEOUT) as own:
+            return await _async_request_soup(url, own)
+    async with session.get(url) as resp:
+        resp.raise_for_status()
+        return BeautifulSoup(await resp.text(), "html.parser")
 
 
 async def async_get_channels(no_cache=False, refresh_interval=4):
-    '''
-    Get channel list and corresponding urls
-    '''
-    # Check cache
+    """Get channel list and corresponding urls."""
     now = datetime.datetime.now()
-    max_cache_age = datetime.timedelta(hours=refresh_interval)
-    if not no_cache and 'channels' in _CACHE:
-        cache = _CACHE.get('channels')
-        # print('async_get_channels cache ', cache)
-        cache_age = cache.get('last_updated')
-        if now - cache_age < max_cache_age:
-            _LOGGER.debug('Found channel list in cache.')
-            # print('async_get_channels cache ', cache)
+    max_age = datetime.timedelta(hours=refresh_interval)
+    cache = _CACHE.get("channels")
+    if cache and not no_cache:
+        if now - cache["last_updated"] < max_age:
             return cache
-        else:
-            _LOGGER.debug('Found outdated channel list in cache. Update it.')
-            _CACHE.pop('channels')
+        _CACHE.pop("channels", None)
 
-    soup = await _async_request_soup(BASE_URL + '/stacje')
+    soup = await _async_request_soup(BASE_URL + "/stacje")
+    ul = soup.find("ul", class_="channelList")
     channels = {}
-    tv_station = soup.find('ul', class_='channelList').find_all('li')
-
-    for station in range(len(tv_station)):
-        try:
-            href = tv_station[station].find('a')['href']
-            tvStationName = tv_station[station].find('a')['title']
-            # print('nazwa_stacji', tvStationName)
-            channels[tvStationName] = BASE_URL + href
-            # print(station, ' nazwa_stacji channels', channels[tvStationName])
-
-        except Exception as exc:
-            _LOGGER.error('Exception occured while fetching the channel '
-                          'list: %s', exc)
+    for li in ul.find_all("li") if ul else []:
+        link = li.find("a")
+        if link and link.get("href") and link.get("title"):
+            channels[link["title"]] = BASE_URL + link["href"]
     if channels:
-        _CACHE['channels'] = {'last_updated': now, 'data': channels}
+        _CACHE["channels"] = {"last_updated": now, "data": channels}
+        return _CACHE["channels"]
+    _LOGGER.error("Channel list is empty - programtv.onet.pl layout changed?")
+    return None
 
-        return _CACHE['channels']
 
-
-
-def get_current_program_progress(program):
-    '''
-    Get the current progress of the program in %
-    '''
-    now = datetime.datetime.now()
-    program_duration = get_program_duration(program)
-    if not program_duration:
-        return
-    progress = now - program.get('start_time')
-    return progress.seconds * 100 / program_duration
+async def async_determine_channel(channel):
+    """Return the EPG channel name best matching `channel`."""
+    channel_data = await async_get_channels()
+    if not channel_data:
+        _LOGGER.error("No channel data. Cannot determine requested channel.")
+        return None
+    channels = list(channel_data["data"].keys())
+    if channel in channels:
+        return channel
+    match = process.extractOne(channel, channels)
+    if not match:
+        return None
+    _LOGGER.debug("No direct match for %s. Guessed %s", channel, match[0])
+    return match[0]
 
 
 def get_program_duration(program):
-    '''
-    Get a program's duration in seconds
-    '''
-    program_start = program.get('start_time')
-    program_end = program.get('end_time')
-    if not program_start or not program_end:
-        _LOGGER.error('Could not determine program start and/or end times.')
-        _LOGGER.debug('Program data: %s', program)
-        return
-    program_duration = program_end - program_start
-    return program_duration.seconds
+    """Program duration in seconds."""
+    start = program.get("start_time")
+    end = program.get("end_time")
+    if not start or not end:
+        _LOGGER.debug("Could not determine program start/end: %s", program)
+        return None
+    return int((end - start).total_seconds())
+
+
+def get_current_program_progress(program):
+    """Progress of the program in %."""
+    duration = get_program_duration(program)
+    if not duration:
+        return None
+    elapsed = (datetime.datetime.now() - program["start_time"]).total_seconds()
+    return elapsed * 100 / duration
 
 
 def get_remaining_time(program):
-    '''
-    Get the remaining time in seconds of a program that is currently on.
-    '''
+    """Seconds elapsed since the start of the current program (0 if ended)."""
+    start = program.get("start_time")
+    end = program.get("end_time")
+    if not start or not end:
+        _LOGGER.debug("Could not determine program start/end: %s", program)
+        return None
     now = datetime.datetime.now()
-    program_start = program.get('start_time')
-    program_end = program.get('end_time')
-    if not program_start or not program_end:
-        _LOGGER.error('Could not determine program start and/or end times.')
-        _LOGGER.debug('Program data: %s', program)
-        return
-    if now > program_end:
-        _LOGGER.error('The provided program has already ended.')
-        _LOGGER.debug('Program data: %s', program)
+    if now > end:
         return 0
-    progress = now - program_start
-    # print(progress)
-    return progress.seconds
+    return int((now - start).total_seconds())
+
+
+async def _async_program_details(session, url):
+    """Return (description, image) from a program detail page."""
+    try:
+        soup = await _async_request_soup(url, session)
+        desc_tag = soup.find("p", class_="entryDesc")
+        desc = desc_tag.text.strip() if desc_tag else ""
+        img_tag = soup.find("img", attrs={"class": "lazyImg"})
+        img = "http:" + img_tag["data-original"] if img_tag else ""
+        if img == FAKE_IMG:
+            img = ""
+        return desc, img
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("No details for %s: %s", url, exc)
+        return "", ""
 
 
 async def async_get_program_guide(channel, no_cache=False, refresh_interval=4):
-    """
-    Get the program data for a channel
-    """
-    # print('async_get_program_guide channel', channel)
-
+    """Get the program data for a channel."""
     chan = await async_determine_channel(channel)
-
-    # print('#async_get_program_guide chan', chan)
+    if not chan:
+        return None
 
     now = datetime.datetime.now()
-    max_cache_age = datetime.timedelta(hours=refresh_interval)
-
-    if not no_cache and 'guide' in _CACHE and _CACHE.get('guide').get(chan):
-        cache = _CACHE.get('guide').get(chan)
-        cache_age = cache.get('last_updated')
-        if now - cache_age < max_cache_age:
-            _LOGGER.debug('Found program guide in cache.')
-            return cache.get('data')
-        else:
-            _LOGGER.debug('Found outdated program guide in cache. Update it.')
-            _CACHE['guide'].pop(chan)
+    max_age = datetime.timedelta(hours=refresh_interval)
+    cached = _CACHE.get("guide", {}).get(chan)
+    if cached and not no_cache:
+        if now - cached["last_updated"] < max_age:
+            return cached["data"]
+        _CACHE["guide"].pop(chan, None)
 
     chans = await async_get_channels()
-    # print('async_get_program_guide chans ', chans)
-
-    url = chans.get('data', {}).get(chan)
-
+    url = (chans or {}).get("data", {}).get(chan)
     if not url:
-        _LOGGER.error('Could not determine URL for %s', chan)
-        return
+        _LOGGER.error("Could not determine URL for %s", chan)
+        return None
 
-    soup = await _async_request_soup(url)
-    programs = []
+    async with aiohttp.ClientSession(timeout=_TIMEOUT) as session:
+        soup = await _async_request_soup(url, session)
+        emissions = soup.find("div", class_="emissions")
+        if not emissions or not emissions.find("ul"):
+            _LOGGER.error("Unexpected EPG page layout for %s", chan)
+            return None
+        items = emissions.find("ul").find_all("li")
+        day = datetime.datetime.strptime(
+            emissions.find("span", class_="date").find("span").text.strip(),
+            "%Y-%m-%d",
+        ).date()
 
-    ul_tag = soup.find('div', class_='emissions').find('ul').find_all('li')
-
-    """ What the date today from EPG"""
-    today_str = soup.find('div', class_='emissions').find('span', class_='date').find('span').text.strip()
-    today = datetime.datetime.strptime(today_str, '%Y-%m-%d').date()
-
-
-    for prg_item in range(len(ul_tag)):
-
-        try:
-            prog_name = ul_tag[prg_item].find('a').text.strip()
-            # nazwa programu
-            # print('prog_name' ,prog_name)
-
-            prog_url = BASE_URL[:26] + ul_tag[prg_item].find('a')['href']
-
-            # print('prog_url' , prog_url)
-
-            if not prog_url:
-                _LOGGER.warning('Failed to retrieve the detail URL for program %s. '
-                                'The summary will be empty', prog_name)
+        programs = []
+        for i, item in enumerate(items):
             try:
-                prog_type = ul_tag[prg_item].find('span', class_='type').text.strip()
-                # print('prog_type', prog_type)
+                link = item.find("a")
+                name = link.text.strip()
+                prog_url = BASE_URL + link["href"]
+                type_tag = item.find("span", class_="type")
+                prog_type = type_tag.text.strip() if type_tag else ""
+                titles = item.find("div", class_="titles")
+                p_tag = titles.find("p") if titles else None
+                summary = p_tag.text.strip() if p_tag else ""
 
-            except Exception:
-                prog_type = ''
-                # print('prog_type e', prog_type)
-                # dla zakończenia programy nie ma typu programu
-                _LOGGER.debug('Exception occured while fetching the program genre')
+                start_t = datetime.datetime.strptime(
+                    item.find("span", class_="hour").text.strip(), "%H:%M"
+                )
+                try:
+                    stop_t = datetime.datetime.strptime(
+                        items[i + 1].find("span", class_="hour").text.strip(), "%H:%M"
+                    )
+                except (IndexError, AttributeError, ValueError):
+                    stop_t = start_t + datetime.timedelta(hours=2)
 
-            try:
-                prog_summary = ul_tag[prg_item].find('div', class_='titles').find('p').text.strip()
-                # print('prog_summary ', prog_summary)
-                _LOGGER.debug('prog_summary ' + prog_summary)
-            except Exception:
-                prog_summary = ''
-                # print('prog_summary  e', prog_summary)
-                _LOGGER.debug('Exception occured while fetching the program summary')
+                prog_start = datetime.datetime.combine(day, start_t.time())
+                if start_t > stop_t:
+                    day += datetime.timedelta(days=1)
+                prog_end = datetime.datetime.combine(day, stop_t.time())
 
-            start_time = (
-                datetime.datetime.strptime(ul_tag[prg_item].find('span', class_='hour').text.strip(), '%H:%M'))
-            # print('start_time' , start_time)
-
-            try:
-
-                stop_time = (datetime.datetime.strptime(
-                    ul_tag[prg_item + 1].find('span', class_='hour').text.strip(), '%H:%M'))
-                # print('stop_time', stop_time)
-
-            except Exception:
-
-                stop_time = start_time + datetime.timedelta(hours=2)
-                _LOGGER.debug('Exception occured while fetching the program end')
-
-            prog_start = datetime.datetime.combine(today, start_time.time())
-            # print('prog_start', prog_start)
-
-            """ is it next day?"""
-            if start_time > stop_time:
-                # print('nowa doba')
-                today += datetime.timedelta(days=1)
-
-            prog_end = datetime.datetime.combine(today, stop_time.time())
-            # print('prog_end', prog_end)
-
-            # obrazki są na stronie programu i trzeba jeszcze jedną soup
-            try:
-
-                url_soup = await _async_request_soup(prog_url)
-                
-                prog_full_desc = url_soup.find('p', class_='entryDesc').text.strip()
-                _LOGGER.debug('prog_full_desc' + prog_full_desc)
-                
-                prog_img = 'http:' + url_soup.find('img', attrs={'class': 'lazyImg'})['data-original']
-                if prog_img == 'http://ocdn.eu/program-tv-transforms/1/LCFktlEYWRtL2IzNzk5OGMwYTExODlhNWNmYzA4ZWY5OTQwNTllNTQ4N2Q3N2U2Y2RkMWVlMTIxMGU4NTRmYjdiYzllNmNmNjKRlQLNASwAwsM':
-                    prog_img = ''
-                    # print('Onet fake '+prog_img)
-                    _LOGGER.debug('Fake ONET image')
-
-
-            except Exception:
-                prog_img = ''
-                prog_full_desc = ''
-                _LOGGER.debug('No channel image')
-
-            # print(prog_img)
-            # print(programs)
-            programs.append(
-                {'name': prog_name, 'type': prog_type, 'img': prog_img,
-                 'url': prog_url, 'summary': prog_summary, 'start_time': prog_start,
-                 'end_time': prog_end, 'description': prog_full_desc})
-
-        except Exception as exc:
-            _LOGGER.error('Exception occured while fetching the program guide for channel %s: %s', chan, exc)
-            import traceback
-
-            traceback.print_exc()
-
-    # Set the program summaries asynchronously
-
-
+                desc, img = await _async_program_details(session, prog_url)
+                programs.append(
+                    {
+                        "name": name,
+                        "type": prog_type,
+                        "img": img,
+                        "url": prog_url,
+                        "summary": summary,
+                        "start_time": prog_start,
+                        "end_time": prog_end,
+                        "description": desc,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.error("Error parsing program for %s: %s", chan, exc)
 
     if programs:
-        if 'guide' not in _CACHE:
-            _CACHE['guide'] = {}
-        _CACHE['guide'][chan] = {'last_updated': now, 'data': programs}
-    # print(programs)
+        _CACHE.setdefault("guide", {})[chan] = {"last_updated": now, "data": programs}
     return programs
 
 
 async def async_get_current_program(channel, no_cache=False):
-    """
-    Get the current program info
-    """
-    chan = await async_determine_channel(channel)
-    # print('async_get_current_program chan ', chan)
-
-    guide = await async_get_program_guide(chan, no_cache)
-
-    # print('async_get_current_program guide ', guide)
-
+    """Get the current program info."""
+    guide = await async_get_program_guide(channel, no_cache)
     if not guide:
-        _LOGGER.warning('Could not retrieve TV program for %s', channel)
-        # print('no guide')
-        return
+        _LOGGER.warning("Could not retrieve TV program for %s", channel)
+        return None
     now = datetime.datetime.now()
     for prog in guide:
-        start = prog.get('start_time')
-        # print('start', start)
-        end = prog.get('end_time')
-        if start < now < end:
-            # print('async_get_current_program prog', prog)
+        if prog["start_time"] < now < prog["end_time"]:
             return prog
-
-
-
-
-def _request_soup(*args, **kwargs):
-    loop = asyncio.get_event_loop()
-    res = loop.run_until_complete(_async_request_soup(*args, **kwargs))
-    # print(res)
-    return res
-
-
-def get_channels(*args, **kwargs):
-    loop = asyncio.get_event_loop()
-    res = loop.run_until_complete(async_get_channels(*args, **kwargs))
- 
-
-    return res
-
-
-def get_program_guide(*args, **kwargs):
-    loop = asyncio.get_event_loop()
-    res = loop.run_until_complete(async_get_program_guide(*args, **kwargs))
-
-    return res
-
-
-def get_current_program(*args, **kwargs):
-    loop = asyncio.get_event_loop()
-    res = loop.run_until_complete(async_get_current_program(*args, **kwargs))
-    #
-    return res
-
-
-
+    return None
