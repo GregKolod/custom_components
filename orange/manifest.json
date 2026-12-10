@@ -1,8 +1,15 @@
 {
   "domain": "orange",
   "name": "Orange Livebox Poland",
-  "documentation": "",
-  "requirements": [],
+  "version": "0.1.0",
+  "documentation": "https://github.com/GregKolod/custom_components/tree/master/orange",
+  "requirements": [
+    "fuzzywuzzy",
+    "beautifulsoup4"
+  ],
   "dependencies": [],
-  "codeowners": ["@pschmitt"]
+  "codeowners": [
+    "@GregKolod"
+  ],
+  "iot_class": "local_polling"
 }
